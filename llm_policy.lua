@@ -864,12 +864,14 @@ local CLIENT_FAULT_KINDS = {
 
 -- A failure counts against the seller it reached. One that never reached a
 -- seller counts against the provider, unless the host held it back for a busy
--- seller (a rate limit: it only spreads load off that seller). A payment
--- failure can be buyer-wide, so it stops the provider. The host's
+-- seller (a rate limit: it only spreads load off that seller). A funded
+-- channel isolates payment failures to its seller. Without one, the buyer
+-- may be unable to pay any seller. The host's
 -- _fold_route_outcome (llm_router_host.py) applies the same seller_unreached rule.
 local function failure_breaker_key(cand, response, error_kind)
     local seller = util.seller_breaker_key(cand)
-    if seller == nil or error_kind == "payment_required"
+    if seller == nil
+            or (error_kind == "payment_required" and cand.offer.channel_funded ~= true)
             or (response.seller_unreached and error_kind ~= "rate_limit") then
         return cand.provider_id
     end

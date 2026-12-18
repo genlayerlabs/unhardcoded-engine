@@ -22,6 +22,7 @@ local function config()
         profiles = { default = { retry_policy = "balanced", scorer = { "field", "context" } } },
         retry_policies = {
             balanced = {
+                payment_required = { action = "next_candidate", open_breaker_ms = 300000 },
                 rate_limit   = { action = "next_candidate", open_breaker_ms = 30000 },
                 server_error = { action = "next_candidate" },
                 unknown      = { action = "next_candidate" },
@@ -38,15 +39,17 @@ end
 local now = 0
 
 -- Responses are consumed in order per seller (peer id) or static provider.
-local function mock_host(responses)
+local function mock_host(responses, channel_funded)
     local counts, log = {}, {}
     now = 0
     host = {
         log = function() end, env = function() return nil end, sleep_ms = function() end,
         now_ms = function() now = now + 50; return now end,
         discover = function()
+            local first = offer("s1", 40000)
+            first.channel_funded = channel_funded
             return { ok = true, fetched_at_ms = 0,
-                     offers = { offer("s1", 40000), offer("s2", 30000), offer("s3", 20000) } }
+                     offers = { first, offer("s2", 30000), offer("s3", 20000) } }
         end,
         call_provider = function(req)
             local who = req.offer and req.offer.peer_id or req.provider_id
@@ -189,20 +192,40 @@ t.test("a recovered seller breaker is dropped", function()
     t.truthy(breakers().mkt, "provider records stay")
 end)
 
-t.test("a seller's payment_required stops the whole provider", function()
-    r.reset()
-    local cfg = config()
-    cfg.retry_policies.balanced.payment_required = { action = "next_candidate", open_breaker_ms = 300000 }
-    mock_host({
+t.test("payment_required on a funded channel leaves other sellers available", function()
+    reset()
+    local log = mock_host({
         s1 = { { ok = false, error_kind = "payment_required", http_status = 402 } },
-        p2 = { { ok = true, response = { text = "p2" } } },
-    })
-    assert(router.init(cfg))
+        s2 = { { ok = true, response = { text = "s2" } }, { ok = true, response = { text = "s2" } } },
+    }, true)
     router.execute({ prompt = "hi", profile = "default" })
-    t.truthy(breakers().mkt.open, "the buyer cannot pay any seller")
-    t.eq(breakers().mkt.open_until_ms - breakers().mkt.opened_at_ms, 300000, "for the action's window")
-    t.falsy(breakers()["mkt@s1"], "not the seller's fault")
+    local b = breakers()["mkt@s1"]
+    t.truthy(b and b.open, "the drained seller's breaker opens")
+    t.eq(b.open_until_ms - b.opened_at_ms, 300000, "for the action's window")
+    t.falsy(breakers().mkt and breakers().mkt.open, "provider stays available")
+    router.execute({ prompt = "hi", profile = "default" })
+    t.eq(log[3], "s2", "the next request prefers another seller")
 end)
+
+for _, case in ipairs({
+    { name = "unknown channel" },
+    { name = "unfunded channel", funded = false },
+    { name = "unreached seller", funded = true, unreached = true },
+}) do
+    t.test("payment_required stops the whole provider: " .. case.name, function()
+        reset()
+        mock_host({
+            s1 = { { ok = false, error_kind = "payment_required", http_status = 402,
+                     seller_unreached = case.unreached } },
+            p2 = { { ok = true, response = { text = "p2" } } },
+        }, case.funded)
+        router.execute({ prompt = "hi", profile = "default" })
+        local b = breakers().mkt
+        t.truthy(b.open, "provider breaker open")
+        t.eq(b.open_until_ms - b.opened_at_ms, 300000, "for the action's window")
+        t.falsy(breakers()["mkt@s1"], "no seller breaker")
+    end)
+end
 
 t.test("seller failures stamp their time and add up within the failure window", function()
     reset()
