@@ -23,6 +23,7 @@ local files = {
     "tests/unit/flow_data.lua",
     "tests/unit/reliability_field.lua",
     "tests/unit/security.lua",
+    "tests/unit/seller_breakers.lua",
 }
 
 for _, f in ipairs(files) do

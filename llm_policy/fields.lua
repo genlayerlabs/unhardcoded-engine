@@ -74,8 +74,7 @@ Fl.CORE = {
         get = function(c, _ctx) return c.no_log end },
     breaker_open = { sort = "Bool", default = false, source = "state",
         get = function(c, ctx)
-            local b = ctx.state and ctx.state.breakers or nil
-            return b and (b[c.provider_id] == true)
+            return util.breaker_open(ctx.state and ctx.state.breakers, c)
         end },
     disabled = { sort = "Bool", default = false, source = "state",
         get = function(c, ctx)

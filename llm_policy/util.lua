@@ -38,6 +38,21 @@ function U.pm_key(provider_id, model_family)
     return provider_id .. "|" .. model_family
 end
 
+-- Breaker key of the marketplace seller a candidate is pinned to, or nil.
+function U.seller_breaker_key(cand)
+    local peer = cand.offer and cand.offer.peer_id
+    if peer == nil then return nil end
+    return cand.provider_id .. "@" .. tostring(peer)
+end
+
+-- A candidate is breaker-open when its provider's or its seller's breaker is.
+function U.breaker_open(breakers, cand)
+    if not breakers then return false end
+    if breakers[cand.provider_id] == true then return true end
+    local seller = U.seller_breaker_key(cand)
+    return seller ~= nil and breakers[seller] == true
+end
+
 -- Deterministic, portable PRNG (MINSTD LCG). Stays < 2^53 so it is identical
 -- under any Lua (5.4 ints, mlua, float-only). Warms up so small seeds (1,2,3…)
 -- decorrelate. Returns a closure yielding floats in (0,1). Used by seeded

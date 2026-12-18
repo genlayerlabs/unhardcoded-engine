@@ -124,6 +124,9 @@ effects.
 | `has_tee`, `no_log` | Bool | catalog | false |
 | `breaker_open`, `disabled` | Bool | state | false |
 
+`breaker_open` holds when the candidate's provider breaker is open or, for a
+candidate pinned to a marketplace seller (`offer.peer_id`), that seller's is.
+
 Defaults are conservative by design: a candidate with no declared price does
 **not** pass a price ceiling (the legacy declarative gate read missing as 0;
 the IR pins the strict reading). Tier order defaults to

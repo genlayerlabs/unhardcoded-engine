@@ -45,7 +45,7 @@ local function score_all(scorer, candidates, ctx)
     for _, cand in ipairs(candidates) do
         local raw, breakdown = scorer(cand, ctx)
         breakdown = breakdown or {}
-        local open = breakers[cand.provider_id] == true
+        local open = util.breaker_open(breakers, cand)
         breakdown.raw = raw
         breakdown.breaker_open = open
         scored[#scored + 1] = {
