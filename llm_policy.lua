@@ -35,7 +35,7 @@ local CATALOG = {
 
 -- Mutable runtime state. dump_state/restore_state work on this.
 local RUNTIME = {
-    circuit_breakers   = {},  -- [provider_id] = { open, opened_at_ms, open_until_ms, consecutive_failures }
+    circuit_breakers   = {},  -- [provider_id] or [provider_id .. "@" .. peer_id] = { open, opened_at_ms, open_until_ms, consecutive_failures, provider_id?, peer_id? }
     ema_metrics        = {},  -- [provider_id .. "|" .. model_family] = { price_in, price_out, last_quality_eval }; reliability is host-owned (#15)
     disabled_providers = {},  -- [provider_id] = { kind = error_kind, at_ms } (legacy: reason_string)
     discovery_cache    = {},  -- [discovery_id] = { offers, fetched_at_ms }
@@ -483,14 +483,19 @@ local function disable_view(d, now_ms)
              ms_until_recovery = math.max(0, at_ms + ttl - now_ms) }
 end
 
-local function circuit_breaker_state(provider_id, now_ms)
-    local b = RUNTIME.circuit_breakers[provider_id]
+local function circuit_breaker_state(key, now_ms)
+    local b = RUNTIME.circuit_breakers[key]
     if not b then return false end
     local v = breaker_view(b, now_ms)
     if b.open and not v.open then
-        -- breaker auto-recovers
+        -- breaker auto-recovers; sellers come and go, so a healthy one keeps no record
         b.open = false
         b.consecutive_failures = 0
+        if b.peer_id ~= nil then RUNTIME.circuit_breakers[key] = nil end
+    elseif not v.open and b.peer_id ~= nil
+            and now_ms - (b.last_failure_ms or 0) >= DEFAULTS.circuit_breaker_failure_ms then
+        -- a closed seller's failures far apart do not add up
+        RUNTIME.circuit_breakers[key] = nil
     end
     return v.open
 end
@@ -533,6 +538,7 @@ function M.provider_status(now_ms)
                 disabled  = nil,
                 credits_remaining_usd = nil,
                 models    = {},
+                sellers   = {},  -- [peer_id] = breaker view; never affects availability
             }
             providers[pid] = p
         end
@@ -548,7 +554,11 @@ function M.provider_status(now_ms)
     for pid, b in pairs(RUNTIME.circuit_breakers or {}) do
         local v = breaker_view(b, now_ms)
         v.recovered = nil  -- wrapper-internal marker, not part of the schema
-        ensure(pid).breaker = v
+        if b.peer_id ~= nil then
+            ensure(b.provider_id).sellers[b.peer_id] = v
+        else
+            ensure(pid).breaker = v
+        end
     end
 
     for pid, d in pairs(RUNTIME.disabled_providers or {}) do
@@ -852,9 +862,33 @@ local CLIENT_FAULT_KINDS = {
     context_overflow = true,
 }
 
-local function update_breaker_on_failure(provider_id, now_ms, open_breaker_ms)
-    local b = RUNTIME.circuit_breakers[provider_id]
-            or { open = false, consecutive_failures = 0 }
+-- A failure counts against the seller it reached. One that never reached a
+-- seller counts against the provider, unless the host held it back for a busy
+-- seller (a rate limit: it only spreads load off that seller). A payment
+-- failure can be buyer-wide, so it stops the provider. The host's
+-- _fold_route_outcome (llm_router_host.py) applies the same seller_unreached rule.
+local function failure_breaker_key(cand, response, error_kind)
+    local seller = util.seller_breaker_key(cand)
+    if seller == nil or error_kind == "payment_required"
+            or (response.seller_unreached and error_kind ~= "rate_limit") then
+        return cand.provider_id
+    end
+    return seller
+end
+
+local function update_breaker_on_failure(cand, key, now_ms, open_breaker_ms)
+    local b = RUNTIME.circuit_breakers[key]
+    if b and not b.open and b.peer_id ~= nil
+            and now_ms - (b.last_failure_ms or 0) >= DEFAULTS.circuit_breaker_failure_ms then
+        b = nil  -- an old closed streak does not add up
+    end
+    if not b then
+        b = { open = false, consecutive_failures = 0 }
+        if key ~= cand.provider_id then
+            b.provider_id, b.peer_id = cand.provider_id, cand.offer.peer_id
+        end
+    end
+    if b.peer_id ~= nil then b.last_failure_ms = now_ms end
     b.consecutive_failures = (b.consecutive_failures or 0) + 1
     -- 0 is truthy in Lua, so a bare truthiness test made open_breaker_ms = 0
     -- ("no opinion") force the breaker open. The magnitude decides both.
@@ -875,17 +909,22 @@ local function update_breaker_on_failure(provider_id, now_ms, open_breaker_ms)
         b.opened_at_ms  = now_ms
         b.open_until_ms = until_ms
     end
-    RUNTIME.circuit_breakers[provider_id] = b
+    RUNTIME.circuit_breakers[key] = b
 end
 
-local function update_breaker_on_success(provider_id)
-    local b = RUNTIME.circuit_breakers[provider_id]
-    if b then
-        b.consecutive_failures = 0
-        b.open = false
-        -- the deadline only means something while open; clearing it keeps a
-        -- later re-open from inheriting a stale one.
-        b.open_until_ms = nil
+-- A seller's success also proves its provider up.
+local function update_breaker_on_success(cand)
+    for _, key in ipairs({ cand.provider_id, util.seller_breaker_key(cand) }) do
+        local b = RUNTIME.circuit_breakers[key]
+        if b and b.peer_id ~= nil then
+            RUNTIME.circuit_breakers[key] = nil
+        elseif b then
+            b.consecutive_failures = 0
+            b.open = false
+            -- the deadline only means something while open; clearing it keeps a
+            -- later re-open from inheriting a stale one.
+            b.open_until_ms = nil
+        end
     end
 end
 
@@ -1054,7 +1093,7 @@ local function handle_response(state, response)
     state.trace.decision_path[#state.trace.decision_path + 1] = event
 
     if response.ok then
-        update_breaker_on_success(cand.provider_id)
+        update_breaker_on_success(cand)
         state.trace.total_latency_ms = clock() - state.started_at
         return finish(state, {
             ok       = true,
@@ -1096,7 +1135,7 @@ local function handle_response(state, response)
     if act == "disable_provider" and CLIENT_FAULT_KINDS[error_kind] then act = "next_candidate" end
 
     if not CLIENT_FAULT_KINDS[error_kind] then
-        update_breaker_on_failure(cand.provider_id, clock(), open_ms)
+        update_breaker_on_failure(cand, failure_breaker_key(cand, response, error_kind), clock(), open_ms)
     end
 
     if act == "abort" then

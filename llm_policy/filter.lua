@@ -5,6 +5,8 @@
 -- today's trace.rejected reasons). Pure: reads ctx.request + ctx.state, never a
 -- global. See docs/POLICY_DESIGN.md §5.1.
 
+local util = require("llm_policy.util")
+
 local F = {}
 
 local NEED_TO_CAP = {
@@ -91,7 +93,7 @@ end
 
 function F.breaker_closed()
     return function(cand, ctx)
-        if (ctx.state.breakers or {})[cand.provider_id] == true then
+        if util.breaker_open(ctx.state.breakers, cand) then
             return false, "breaker_open"
         end
         return true
